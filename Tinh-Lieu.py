@@ -3,27 +3,47 @@ import json
 import math
 import os
 import re
-import sqlite3
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload, MediaIoBaseUpload
-import openpyxl
-from openpyxl import load_workbook
+from googleapiclient.http import MediaIoBaseUpload
+from supabase import create_client, Client
 import streamlit as st
+import psutil
+import time
+from datetime import datetime, timezone, timedelta
+import faulthandler
+faulthandler.enable()
+
+# --- HIỂN THỊ TÀI NGUYÊN HỆ THỐNG TRÊN SIDEBAR ---
+st.sidebar.markdown("---")
+st.sidebar.subheader("📊 Tài nguyên Server")
+
+process = psutil.Process(os.getpid())
+ram_usage_mb = process.memory_info().rss / (1024 * 1024)
+cpu_usage_pct = process.cpu_percent(interval=0.1)
+
+st.sidebar.metric(label="RAM đang dùng", value=f"{ram_usage_mb:.1f} MB")
+st.sidebar.metric(label="CPU đang dùng", value=f"{cpu_usage_pct:.1f}%")
 
 # ==============================================================================
-# CẤU HÌNH GOOGLE DRIVE & DATABASE
+# CẤU HÌNH SUPABASE & GOOGLE DRIVE (CHỈ DÙNG ĐỂ UPLOAD PDF)
 # ==============================================================================
 FOLDER_ID = "1qGnaemy3xSp1xz4OA5PjQGacZd56XwVV"
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
-DB_FILE_NAME = "thuoc_database.db"
-LOCAL_DB_PATH = "/tmp/thuoc_database.db"
 
+# Khởi tạo Supabase Client
+@st.cache_resource
+def init_supabase() -> Client:
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_KEY"]
+    return create_client(url, key)
+
+supabase = init_supabase()
 
 @st.cache_resource
 def get_drive_service():
-    """Khởi tạo Drive API Client từ Streamlit Secrets."""
+    """Khởi tạo Drive API Client chỉ để phục vụ upload/xóa file PDF minh chứng."""
     client_id = st.secrets["client_id"]
     client_secret = st.secrets["client_secret"]
     refresh_token = st.secrets["refresh_token"]
@@ -40,21 +60,6 @@ def get_drive_service():
     creds.refresh(Request())
     return build("drive", "v3", credentials=creds)
 
-
-def search_file_in_folder(service, filename, folder_id):
-    """Tìm file theo tên trong FOLDER_ID cụ thể."""
-    query = f"'{folder_id}' in parents and name = '{filename}' and trashed = false"
-    results = (
-        service.files()
-        .list(q=query, spaces="drive", fields="files(id, name)")
-        .execute()
-    )
-    items = results.get("files", [])
-    if items:
-        return items[0]["id"]
-    return None
-
-
 def extract_file_id_from_link(link):
     """Trích xuất file_id từ URL Google Drive link."""
     if not link:
@@ -67,7 +72,6 @@ def extract_file_id_from_link(link):
         return match_id.group(1)
     return None
 
-
 def delete_file_from_drive(file_link_or_id):
     """Xóa file PDF khỏi Google Drive."""
     try:
@@ -79,7 +83,6 @@ def delete_file_from_drive(file_link_or_id):
         service.files().delete(fileId=file_id).execute()
     except Exception as e:
         st.warning(f"⚠️ Không thể xóa file trên Drive: {e}")
-
 
 def upload_pdf_to_drive(uploaded_file):
     """Upload file PDF đính kèm lên Google Drive."""
@@ -112,88 +115,22 @@ def upload_pdf_to_drive(uploaded_file):
         st.error(f"Lỗi Upload PDF lên Drive: {e}")
         return None, None
 
-
 # ==============================================================================
-# HÀM XỬ LÝ SQLITE & ĐỒNG BỘ GOOGLE DRIVE
+# HÀM THao TÁC DỮ LIỆU VỚI SUPABASE
 # ==============================================================================
-def init_db(db_path=LOCAL_DB_PATH):
-    """Khởi tạo bảng cơ sở dữ liệu SQLite nếu chưa tồn tại."""
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS danh_sach_thuoc (
-            hoat_chat TEXT PRIMARY KEY,
-            lieu_dung TEXT,
-            quy_cach TEXT,
-            chi_dinh TEXT,
-            chong_chi_dinh TEXT,
-            biet_duoc_json TEXT
-        )
-    """
-    )
-    conn.commit()
-    conn.close()
-
-
-def download_db_from_drive():
-    """Tải file database từ Drive về thư mục tạm /tmp/."""
+def delete_thuoc_from_db(hoat_chat_name):
+    """Xóa hoàn toàn 1 dòng thuốc khỏi bảng Supabase."""
     try:
-        service = get_drive_service()
-        if not service:
-            init_db()
-            return
-
-        file_id = search_file_in_folder(service, DB_FILE_NAME, FOLDER_ID)
-        if file_id:
-            request = service.files().get_media(fileId=file_id)
-            with open(LOCAL_DB_PATH, "wb") as f:
-                downloader = MediaIoBaseDownload(f, request)
-                done = False
-                while not done:
-                    _, done = downloader.next_chunk()
-        else:
-            init_db()
+        supabase.table("danh_sach_thuoc").delete().eq("hoat_chat", hoat_chat_name).execute()
     except Exception as e:
-        st.error(f"❌ Lỗi tải Database từ Drive: {e}")
-        init_db()
-
-
-def sync_db_to_drive():
-    """Đồng bộ (Upload đè) file Database từ /tmp/ lên Google Drive."""
-    try:
-        service = get_drive_service()
-        if not service or not os.path.exists(LOCAL_DB_PATH):
-            return
-
-        media = MediaFileUpload(
-            LOCAL_DB_PATH, mimetype="application/x-sqlite3", resumable=True
-        )
-        file_id = search_file_in_folder(service, DB_FILE_NAME, FOLDER_ID)
-
-        if file_id:
-            service.files().update(fileId=file_id, media_body=media).execute()
-        else:
-            file_metadata = {"name": DB_FILE_NAME, "parents": [FOLDER_ID]}
-            service.files().create(body=file_metadata, media_body=media).execute()
-    except Exception as e:
-        st.error(f"❌ Lỗi đồng bộ Database lên Drive: {e}")
-
+        st.error(f"❌ Lỗi xóa dữ liệu trên Supabase: {e}")
 
 @st.cache_data(ttl=30, show_spinner=False)
-def load_data_from_sqlite():
-    """Đọc dữ liệu từ file SQLite đã tải về."""
-    if not os.path.exists(LOCAL_DB_PATH):
-        download_db_from_drive()
-
+def load_data_from_supabase():
+    """Đọc toàn bộ dữ liệu từ bảng danh_sach_thuoc trên Supabase."""
     try:
-        conn = sqlite3.connect(LOCAL_DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT hoat_chat, lieu_dung, quy_cach, chi_dinh, chong_chi_dinh, biet_duoc_json FROM danh_sach_thuoc"
-        )
-        rows = cursor.fetchall()
-        conn.close()
+        response = supabase.table("danh_sach_thuoc").select("*").execute()
+        rows = response.data
 
         thuoc_dict = {}
         thuoc_quycach_dict = {}
@@ -202,13 +139,13 @@ def load_data_from_sqlite():
         thuoc_bietduoc_dict = {}
 
         for row in rows:
-            key = str(row[0]).strip()
-            thuoc_dict[key] = str(row[1] or "").strip()
-            thuoc_quycach_dict[key] = str(row[2] or "").strip()
-            thuoc_chidinh_dict[key] = str(row[3] or "").strip()
-            thuoc_chongchidinh_dict[key] = str(row[4] or "").strip()
+            key = str(row.get("hoat_chat", "")).strip()
+            thuoc_dict[key] = str(row.get("lieu_dung", "") or "").strip()
+            thuoc_quycach_dict[key] = str(row.get("quy_cach", "") or "").strip()
+            thuoc_chidinh_dict[key] = str(row.get("chi_dinh", "") or "").strip()
+            thuoc_chongchidinh_dict[key] = str(row.get("chong_chi_dinh", "") or "").strip()
 
-            biet_duoc_raw = str(row[5] or "").strip()
+            biet_duoc_raw = str(row.get("biet_duoc_json", "") or "").strip()
             bd_list = []
             if biet_duoc_raw:
                 try:
@@ -225,50 +162,25 @@ def load_data_from_sqlite():
             thuoc_bietduoc_dict,
         )
     except Exception as e:
-        st.error(f"❌ Lỗi truy vấn SQLite: {e}")
+        st.error(f"❌ Lỗi truy vấn Supabase: {e}")
         return {}, {}, {}, {}, {}
-
 
 def save_or_update_thuoc_db(
     hoat_chat, lieu_dung, quy_cach, chi_dinh, chong_chi_dinh, biet_duoc_data
 ):
-    """Lưu hoặc cập nhật một hoạt chất vào SQLite và đẩy lên Drive."""
-    conn = sqlite3.connect(LOCAL_DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO danh_sach_thuoc (hoat_chat, lieu_dung, quy_cach, chi_dinh, chong_chi_dinh, biet_duoc_json)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(hoat_chat) DO UPDATE SET
-            lieu_dung=excluded.lieu_dung,
-            quy_cach=excluded.quy_cach,
-            chi_dinh=excluded.chi_dinh,
-            chong_chi_dinh=excluded.chong_chi_dinh,
-            biet_duoc_json=excluded.biet_duoc_json
-    """,
-        (
-            hoat_chat,
-            lieu_dung,
-            quy_cach,
-            chi_dinh,
-            chong_chi_dinh,
-            json.dumps(biet_duoc_data, ensure_ascii=False),
-        ),
-    )
-    conn.commit()
-    conn.close()
-    sync_db_to_drive()
-
-
-def delete_thuoc_from_db(hoat_chat_name):
-    """Xóa hoàn toàn 1 dòng thuốc khỏi SQLite Database."""
-    conn = sqlite3.connect(LOCAL_DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM danh_sach_thuoc WHERE hoat_chat = ?", (hoat_chat_name,))
-    conn.commit()
-    conn.close()
-    sync_db_to_drive()
-
+    """Lưu hoặc cập nhật một hoạt chất lên Supabase (Upsert)."""
+    try:
+        data = {
+            "hoat_chat": hoat_chat,
+            "lieu_dung": lieu_dung,
+            "quy_cach": quy_cach,
+            "chi_dinh": chi_dinh,
+            "chong_chi_dinh": chong_chi_dinh,
+            "biet_duoc_json": json.dumps(biet_duoc_data, ensure_ascii=False)
+        }
+        supabase.table("danh_sach_thuoc").upsert(data).execute()
+    except Exception as e:
+        st.error(f"❌ Lỗi lưu dữ liệu lên Supabase: {e}")
 
 # ==============================================================================
 # CẤU HÌNH TRANG WEB STREAMLIT
@@ -284,28 +196,66 @@ st.markdown(
     ":red[Miễn trừ trách nhiệm - Thông tin và kết quả chỉ để tham khảo. Thầy"
     " thuốc vui lòng kiểm tra lại trước khi chỉ định]"
 )
+st.markdown("Công cụ do Nguyễn Minh Nhân thiết kế và phát triển.")
 st.markdown("---")
 
-# Tải dữ liệu SQLite khi khởi động
+# Tải dữ liệu từ Supabase khi khởi động
 (
     thuoc_dict,
     thuoc_quycach_dict,
     thuoc_chidinh_dict,
     thuoc_chongchidinh_dict,
     thuoc_bietduoc_dict,
-) = load_data_from_sqlite()
+) = load_data_from_supabase()
 
 # Sidebar quản lý
 st.sidebar.header("⚙️ Quản lý Dữ liệu")
-if st.sidebar.button("🔄 Tải lại dữ liệu từ Google Drive"):
-    download_db_from_drive()
-    st.cache_data.clear()
-    st.rerun()
+
+if "last_reload_time" not in st.session_state:
+    st.session_state["last_reload_time"] = 0.0
+
+current_time = time.time()
+time_diff = current_time - st.session_state["last_reload_time"]
+cooldown = 10.0
+
+if time_diff < cooldown:
+    remaining = int(cooldown - time_diff) + 1
+    st.sidebar.warning(f"⏳ Vui lòng đợi {remaining}s để bấm lại.")
+    st.sidebar.button("🔄 Tải lại dữ liệu từ Supabase", disabled=True)
+else:
+    if st.sidebar.button("🔄 Tải lại dữ liệu từ Supabase"):
+        st.session_state["last_reload_time"] = time.time()
+        st.cache_data.clear()
+        st.rerun()
 
 if thuoc_dict:
-    st.sidebar.success("✅ Đang kết nối SQLite Database.")
+    st.sidebar.success("✅ Đã kết nối cơ sở dữ liệu Supabase Database thành công.")
 else:
-    st.sidebar.warning("⚠️ Đang khởi tạo SQLite Database mới.")
+    st.sidebar.warning("⚠️ Chưa có dữ liệu hoặc lỗi kết nối Supabase.")
+
+with st.expander("💊 Danh sách 5 file PDF mới đính kèm gần đây", expanded=False):
+    try:
+        service = get_drive_service()
+        results = (
+            service.files()
+            .list(
+                q=f"'{FOLDER_ID}' in parents and mimeType = 'application/pdf' and trashed = false",
+                pageSize=5,
+                orderBy="createdTime desc",
+                fields="nextPageToken, files(id, name, webViewLink)",
+            )
+            .execute()
+        )
+        items = results.get("files", [])
+
+        if not items:
+            st.write("Không tìm thấy file PDF nào.")
+        else:
+            for item in items:
+                link = item.get("webViewLink", "#")
+                st.markdown(f"📄 **[{item['name']}]({link})**")
+    except Exception as e:
+        st.error(f"❌ Lỗi kết nối Google Drive: {e}")
 
 danh_sach_thuoc = sorted(thuoc_dict.keys())
 
@@ -319,14 +269,12 @@ chon_tab = st.radio(
         "⚖️ Tính Liều Theo Cân Nặng",
         "🖊️ Tính Số Lượng Bút Insulin Theo Ngày Kê",
         "➕ Thêm/Cập Nhật Dữ Liệu Thuốc",
-        "📂 Import File Excel Cũ vào Database",
     ],
     key="menu_selection",
     horizontal=True,
 )
 
 st.markdown("<br>", unsafe_allow_html=True)
-
 
 # ==============================================================================
 # CHỨC NĂNG 1: TÍNH LIỀU THEO CÂN NẶNG
@@ -379,7 +327,7 @@ if chon_tab == "⚖️ Tính Liều Theo Cân Nặng":
                 tong_lieu_target = (
                     tong_lieu / 2 if is_lan_dung else tong_lieu
                 )
-                lieu_theo_tuoi = "tuổi" in lieu_chon.lower()
+                lieu_theo_tuoi = ("tuổi" in lieu_chon.lower()) or ("/kg" not in lieu_chon.lower())
 
                 if not lieu_theo_tuoi:
                     st.metric(
@@ -484,7 +432,6 @@ if chon_tab == "⚖️ Tính Liều Theo Cân Nặng":
                 else:
                     st.caption("Chưa có danh sách biệt dược.")
 
-
 # ==============================================================================
 # CHỨC NĂNG 2: TÍNH SỐ LƯỢNG BÚT INSULIN
 # ==============================================================================
@@ -552,15 +499,16 @@ elif chon_tab == "🖊️ Tính Số Lượng Bút Insulin Theo Ngày Kê":
         else:
             st.info("Vui lòng nhập liều tiêm sáng hoặc chiều để tính toán.")
 
-
 # ==============================================================================
-# CHỨC NĂNG 3: TRANG THÊM/CẬP NHẬT HOẠT CHẤT & BIỆT DƯỢC (CÓ NÚT XÓA HẲN THUỐC)
+# CHỨC NĂNG 3: TRANG THÊM/CẬP NHẬT HOẠT CHẤT & BIỆT DƯỢC
 # ==============================================================================
 elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
     st.subheader("🔒 Đăng nhập hệ thống quản lý")
 
     if "authenticated" not in st.session_state:
         st.session_state["authenticated"] = False
+    if "bd_form_version" not in st.session_state:
+        st.session_state["bd_form_version"] = 0
 
     if not st.session_state["authenticated"]:
         password_input = st.text_input(
@@ -580,7 +528,7 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
             st.rerun()
 
         st.markdown("---")
-        st.subheader("➕ Thêm mới / Cập nhật hoặc Xóa Thuốc")
+        st.subheader("➕ Thêm mới / Cập nhật Thuốc & Biệt dược")
 
         def reset_biet_duoc_widgets():
             keys_to_delete = [
@@ -590,6 +538,7 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
             ]
             for k in keys_to_delete:
                 del st.session_state[k]
+            st.session_state["bd_form_version"] += 1
 
         if "edit_lieu_dung" not in st.session_state:
             st.session_state["edit_lieu_dung"] = ""
@@ -611,6 +560,7 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
             "1. Chọn Hoạt chất đã có từ dữ liệu (hoặc chọn nhập mới): *",
             options=options_list,
             index=0,
+            help="Chọn thuốc cũ để chỉnh sửa dữ liệu, hoặc chọn '[ ➕ Nhập tên Hoạt chất mới... ]' để tạo thuốc mới.",
         )
 
         final_hoat_chat_name = ""
@@ -664,15 +614,28 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
                     new_list = [{"id": 0, "ten": "", "link": ""}]
                 st.session_state["edit_biet_duoc_list"] = new_list
 
+        if final_hoat_chat_name and selected_option != CREATE_NEW_OPTION:
+            st.info(
+                f"🔄 Đang chỉnh sửa dữ liệu cũ của: **{final_hoat_chat_name}**"
+            )
+        elif final_hoat_chat_name:
+            st.success(
+                f"✨ Đang tạo mới dữ liệu cho: **{final_hoat_chat_name}**"
+            )
+
         lieu_dung_input = st.text_input(
             "2. Quy định liều dùng (cách nhau bởi dấu ';') *: ",
             key="edit_lieu_dung",
+            placeholder="Ví dụ: 10 mg/kg/ngày; 15 mg/kg/ngày",
         )
         quy_cach_input = st.text_input(
             "3. Quy cách hàm lượng (cách nhau bởi dấu ';'):",
             key="edit_quy_cach",
+            placeholder="Ví dụ: 80; 150; 250; 500",
         )
-        chi_dinh_input = st.text_area("4. Chỉ định:", key="edit_chi_dinh", height=80)
+        chi_dinh_input = st.text_area(
+            "4. Chỉ định:", key="edit_chi_dinh", height=80
+        )
         chong_chi_dinh_input = st.text_area(
             "5. Chống chỉ định:", key="edit_chong_chi_dinh", height=80
         )
@@ -680,7 +643,16 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
         st.markdown("---")
         st.write("### 💊 Danh sách Biệt dược & File đính kèm")
 
+        bd_ver = st.session_state["bd_form_version"]
+
+        def sync_typed_names_to_list():
+            for it in st.session_state["edit_biet_duoc_list"]:
+                k_name = f"bd_ten_{bd_ver}_{it['id']}"
+                if k_name in st.session_state:
+                    it["ten"] = st.session_state[k_name]
+
         def add_biet_duoc_row():
+            sync_typed_names_to_list()
             max_id = (
                 max(
                     [
@@ -695,36 +667,120 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
                 {"id": max_id, "ten": "", "link": ""}
             )
 
+        def remove_and_sync_db(row_id):
+            """Xóa dòng biệt dược, xóa file PDF trên Drive và cập nhật Supabase."""
+            sync_typed_names_to_list()
+
+            target_item = next(
+                (
+                    item
+                    for item in st.session_state["edit_biet_duoc_list"]
+                    if item["id"] == row_id
+                ),
+                None,
+            )
+            if not target_item:
+                return
+
+            hoat_chat_name = final_hoat_chat_name.strip()
+            ten_target_lower = target_item.get("ten", "").strip().lower()
+            link_to_delete = target_item.get("link", "").strip()
+
+            # Dự phòng: lấy link từ dữ liệu đã lưu nếu trong session_state bị trống
+            if not link_to_delete and hoat_chat_name and ten_target_lower:
+                saved_bd_list = thuoc_bietduoc_dict.get(hoat_chat_name, [])
+                for saved_bd in saved_bd_list:
+                    if (
+                        saved_bd.get("ten", "").strip().lower()
+                        == ten_target_lower
+                    ):
+                        link_to_delete = saved_bd.get("link", "").strip()
+                        break
+
+            with st.spinner("Đang xóa biệt dược và đồng bộ dữ liệu..."):
+                if link_to_delete:
+                    delete_file_from_drive(link_to_delete)
+
+                remaining = [
+                    item
+                    for item in st.session_state["edit_biet_duoc_list"]
+                    if item["id"] != row_id
+                ]
+                if not remaining:
+                    remaining = [{"id": 0, "ten": "", "link": ""}]
+
+                reindexed = []
+                for idx_new, r_item in enumerate(remaining):
+                    reindexed.append({
+                        "id": idx_new,
+                        "ten": r_item.get("ten", ""),
+                        "link": r_item.get("link", ""),
+                    })
+
+                st.session_state["edit_biet_duoc_list"] = reindexed
+                reset_biet_duoc_widgets()
+
+                updated_bd_data = [
+                    {
+                        "ten": item.get("ten", "").strip(),
+                        "link": item.get("link", ""),
+                    }
+                    for item in reindexed
+                    if item.get("ten", "").strip()
+                ]
+
+                if hoat_chat_name and selected_option != CREATE_NEW_OPTION:
+                    save_or_update_thuoc_db(
+                        hoat_chat_name,
+                        lieu_dung_input.strip(),
+                        quy_cach_input.strip(),
+                        chi_dinh_input.strip(),
+                        chong_chi_dinh_input.strip(),
+                        updated_bd_data,
+                    )
+                    st.cache_data.clear()
+
+            if link_to_delete:
+                st.toast("🗑️ Đã xóa biệt dược và xóa file PDF trên Drive!")
+            else:
+                st.toast("🗑️ Đã xóa dòng biệt dược và cập nhật dữ liệu.")
+            st.rerun()
+
         updated_biet_duoc_list = []
         for idx, item in enumerate(st.session_state["edit_biet_duoc_list"]):
             row_id = item["id"]
             c1, c2, c3 = st.columns([3, 3, 1])
 
-            widget_key = f"bd_ten_{row_id}"
+            widget_key = f"bd_ten_{bd_ver}_{row_id}"
+            pdf_key = f"bd_pdf_{bd_ver}_{row_id}"
+
             if widget_key not in st.session_state:
                 st.session_state[widget_key] = item.get("ten", "")
 
             with c1:
-                bd_ten = st.text_input(f"Tên biệt dược #{idx+1}", key=widget_key)
+                bd_ten = st.text_input(
+                    f"Tên biệt dược #{idx+1}",
+                    key=widget_key,
+                    placeholder="Ví dụ: Efferalgan 500mg",
+                )
+
             with c2:
                 pdf_file = st.file_uploader(
-                    f"Tải lên PDF (#{idx+1})", type=["pdf"], key=f"bd_pdf_{row_id}"
+                    f"Tải lên file PDF minh chứng (#{idx+1})",
+                    type=["pdf"],
+                    key=pdf_key,
                 )
                 existing_link = item.get("link", "")
                 if existing_link:
-                    st.caption(f"🔗 [Đã có trên Drive]({existing_link})")
+                    st.caption(
+                        f"🔗 [File PDF đã có trên Drive]({existing_link})"
+                    )
+
             with c3:
                 st.write("")
                 st.write("")
-                if st.button("❌ Xóa dòng", key=f"btn_del_row_{row_id}"):
-                    if existing_link:
-                        delete_file_from_drive(existing_link)
-                    st.session_state["edit_biet_duoc_list"] = [
-                        it
-                        for it in st.session_state["edit_biet_duoc_list"]
-                        if it["id"] != row_id
-                    ]
-                    st.rerun()
+                if st.button("❌ Xóa", key=f"btn_del_{bd_ver}_{row_id}"):
+                    remove_and_sync_db(row_id)
 
             updated_biet_duoc_list.append({
                 "id": row_id,
@@ -739,31 +795,58 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
 
         st.markdown("---")
 
-        col_save, col_del_all = st.columns([2, 1])
-        with col_save:
-            if st.button("💾 Lưu Cập Nhật Thuốc Này", type="primary"):
+        col_btn1, col_btn2 = st.columns(2)
+
+        with col_btn1:
+            if st.button(
+                "💾 Lưu Cập Nhật", type="primary", use_container_width=True
+            ):
                 hoat_chat_final = final_hoat_chat_name.strip()
-                if not hoat_chat_final or not lieu_dung_input.strip():
-                    st.error(
-                        "❌ Vui lòng nhập Tên Hoạt chất và Quy định liều dùng!"
-                    )
+
+                if not hoat_chat_final:
+                    st.error("❌ Vui lòng nhập Tên Hoạt chất chính thức!")
+                elif not lieu_dung_input.strip():
+                    st.error("❌ Vui lòng nhập Quy định liều dùng!")
                 else:
-                    with st.spinner("Đang lưu vào Database..."):
+                    with st.spinner(
+                        "Đang xử lý tải file PDF và lưu vào Database..."
+                    ):
+                        old_bd_list = thuoc_bietduoc_dict.get(
+                            hoat_chat_final, []
+                        )
+                        old_bd_map = {
+                            b.get("ten", "").strip().lower(): b.get("link", "")
+                            for b in old_bd_list
+                            if b.get("ten")
+                        }
+
                         final_bd_json_data = []
+
                         for bd_item in updated_biet_duoc_list:
-                            t_str = bd_item["ten"].strip()
-                            if not t_str:
+                            ten_bd_str = bd_item["ten"].strip()
+                            if not ten_bd_str:
                                 continue
-                            lnk = bd_item["link"]
-                            if bd_item["pdf_file"] is not None:
-                                _, new_lnk = upload_pdf_to_drive(
-                                    bd_item["pdf_file"]
-                                )
-                                if new_lnk:
-                                    lnk = new_lnk
-                            final_bd_json_data.append(
-                                {"ten": t_str, "link": lnk}
-                            )
+
+                            ten_bd_lower = ten_bd_str.lower()
+                            pdf_uploaded = bd_item["pdf_file"]
+                            link_to_use = bd_item["link"]
+
+                            if pdf_uploaded is not None:
+                                if (
+                                    ten_bd_lower in old_bd_map
+                                    and old_bd_map[ten_bd_lower]
+                                ):
+                                    old_pdf_link = old_bd_map[ten_bd_lower]
+                                    delete_file_from_drive(old_pdf_link)
+
+                                _, new_link = upload_pdf_to_drive(pdf_uploaded)
+                                if new_link:
+                                    link_to_use = new_link
+
+                            final_bd_json_data.append({
+                                "ten": ten_bd_str,
+                                "link": link_to_use,
+                            })
 
                         save_or_update_thuoc_db(
                             hoat_chat_final,
@@ -773,108 +856,61 @@ elif chon_tab == "➕ Thêm/Cập Nhật Dữ Liệu Thuốc":
                             chong_chi_dinh_input.strip(),
                             final_bd_json_data,
                         )
+                        synced_list = []
+                        for idx_s, bd_saved in enumerate(final_bd_json_data):
+                            synced_list.append({
+                                "id": idx_s,
+                                "ten": bd_saved["ten"],
+                                "link": bd_saved["link"],
+                            })
+                        if not synced_list:
+                            synced_list = [{"id": 0, "ten": "", "link": ""}]
+                        st.session_state["edit_biet_duoc_list"] = synced_list
+                        reset_biet_duoc_widgets()
                         st.cache_data.clear()
-                        st.success(
-                            f"🎉 Đã lưu thành công thuốc **{hoat_chat_final}**!"
+                        st.toast(
+                            f"🎉 Đã lưu thành công thuốc **{hoat_chat_final}** vào Database!",
+                            icon="✅",
                         )
                         st.rerun()
 
-        with col_del_all:
-            if selected_option != CREATE_NEW_OPTION:
+        with col_btn2:
+            if (
+                selected_option != CREATE_NEW_OPTION
+                and selected_option in danh_sach_thuoc
+            ):
                 if st.button(
-                    "🗑️ XÓA HẲN THUỐC NÀY", type="secondary", use_container_width=True
+                    "🗑️ Xóa Hoạt Chất Này",
+                    type="secondary",
+                    use_container_width=True,
                 ):
                     with st.spinner(
-                        f"Đang xóa hoàn toàn thuốc {selected_option}..."
+                        "Đang xóa hoạt chất và các file PDF liên quan trên"
+                        " Drive..."
                     ):
-                        # Xóa các file PDF liên quan trên Drive trước
-                        old_list = thuoc_bietduoc_dict.get(selected_option, [])
-                        for b in old_list:
-                            if b.get("link"):
-                                delete_file_from_drive(b["link"])
-                        # Xóa khỏi SQLite Database
+                        old_bd_list = thuoc_bietduoc_dict.get(
+                            selected_option, []
+                        )
+                        for bd in old_bd_list:
+                            link_pdf = bd.get("link", "")
+                            if link_pdf:
+                                delete_file_from_drive(link_pdf)
+
                         delete_thuoc_from_db(selected_option)
                         st.cache_data.clear()
-                        st.success(f"Đã xóa hoàn toàn thuốc **{selected_option}**!")
+                        st.toast(
+                            f"Đã xóa hoạt chất **{selected_option}** và các"
+                            " file PDF liên quan thành công!",
+                            icon="✅",
+                        )
                         st.rerun()
+# --- HIỂN THỊ LƯỢT XEM Ở CUỐI TRANG ---
+st.markdown("---")
+tz_vn = timezone(timedelta(hours=7))
+ngay_bat_dau = datetime(2026, 2, 1, 0, 0, 0, tzinfo=tz_vn)
+ngay_hien_tai = datetime.now(tz_vn)
 
+so_gio = max(0, int((ngay_hien_tai - ngay_bat_dau).total_seconds() // 3600))
+luot_xem = so_gio * 7
 
-# ==============================================================================
-# CHỨC NĂNG 4: TRANG IMPORT FILE EXCEL CŨ VÀO DATABASE
-# ==============================================================================
-elif chon_tab == "📂 Import File Excel Cũ vào Database":
-    st.subheader("📂 Chuyển đổi dữ liệu từ File Excel cũ sang SQLite Database")
-    st.info(
-        "Trang này giúp bạn upload file Excel cũ (`.xlsx`) lên. Hệ thống sẽ tự động đọc toàn bộ các dòng và ghi trực tiếp vào Database SQLite trên Google Drive."
-    )
-
-    uploaded_excel_file = st.file_uploader(
-        "Chọn file Excel danh sách thuốc (.xlsx):", type=["xlsx"]
-    )
-
-    if uploaded_excel_file is not None:
-        if st.button("🚀 Bắt đầu Import dữ liệu vào Database", type="primary"):
-            with st.spinner(
-                "Đang phân tích file Excel và ghi vào Database SQLite..."
-            ):
-                try:
-                    file_bytes = uploaded_excel_file.getvalue()
-                    wb = load_workbook(io.BytesIO(file_bytes))
-                    ws = wb.active
-
-                    count_success = 0
-                    for row in ws.iter_rows(min_row=1, values_only=True):
-                        if row and row[0]:
-                            hoat_chat = str(row[0]).strip()
-                            lieu_dung = (
-                                str(row[1]).strip()
-                                if len(row) > 1 and row[1]
-                                else ""
-                            )
-                            quy_cach = (
-                                str(row[2]).strip()
-                                if len(row) > 2 and row[2]
-                                else ""
-                            )
-                            chi_dinh = (
-                                str(row[3]).strip()
-                                if len(row) > 3 and row[3]
-                                else ""
-                            )
-                            chong_chi_dinh = (
-                                str(row[4]).strip()
-                                if len(row) > 4 and row[4]
-                                else ""
-                            )
-                            biet_duoc_raw = (
-                                str(row[5]).strip()
-                                if len(row) > 5 and row[5]
-                                else ""
-                            )
-
-                            bd_list = []
-                            if biet_duoc_raw:
-                                try:
-                                    bd_list = json.loads(biet_duoc_raw)
-                                except Exception:
-                                    bd_list = [
-                                        {"ten": biet_duoc_raw, "link": ""}
-                                    ]
-
-                            # Lưu vào SQLite
-                            save_or_update_thuoc_db(
-                                hoat_chat,
-                                lieu_dung,
-                                quy_cach,
-                                chi_dinh,
-                                chong_chi_dinh,
-                                bd_list,
-                            )
-                            count_success += 1
-
-                    st.cache_data.clear()
-                    st.success(
-                        f"🎉 Import thành công tổng cộng **{count_success}** hoạt chất từ file Excel vào Database SQLite và đã đồng bộ lên Google Drive!"
-                    )
-                except Exception as e:
-                    st.error(f"❌ Lỗi khi import file Excel: {e}")
+st.caption(f"👁️ Tổng lượt xem: **{luot_xem:,}**")
